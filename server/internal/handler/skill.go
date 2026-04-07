@@ -395,6 +395,43 @@ type ImportSkillRequest struct {
 	URL string `json:"url"`
 }
 
+// --- Batch import types ---
+
+type BatchImportPreviewRequest struct {
+	URL string `json:"url"`
+}
+
+type BatchImportPreviewItem struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Exists      bool   `json:"exists"`
+}
+
+type BatchImportPreviewResponse struct {
+	Source string                   `json:"source"`
+	URL    string                   `json:"url"`
+	Skills []BatchImportPreviewItem `json:"skills"`
+}
+
+type BatchImportRequest struct {
+	URL        string   `json:"url"`
+	SkillNames []string `json:"skill_names"`
+}
+
+type BatchImportResultItem struct {
+	Name    string                `json:"name"`
+	Success bool                  `json:"success"`
+	Error   string                `json:"error,omitempty"`
+	Skill   *SkillWithFilesResponse `json:"skill,omitempty"`
+}
+
+type BatchImportResponse struct {
+	Imported int                     `json:"imported"`
+	Skipped  int                     `json:"skipped"`
+	Failed   int                     `json:"failed"`
+	Results  []BatchImportResultItem `json:"results"`
+}
+
 // importedSkill holds the data extracted from an external source.
 type importedSkill struct {
 	name        string
@@ -611,6 +648,109 @@ func parseSkillsShParts(raw string) (owner, repo, skillName string, err error) {
 		return "", "", "", fmt.Errorf("expected URL format: skills.sh/{owner}/{repo}/{skill-name}, got: %s", parsed.Path)
 	}
 	return parts[0], parts[1], parts[2], nil
+}
+
+// parseSkillsShCollectionParts extracts owner and repo from a 2-segment skills.sh URL.
+// URL format: https://skills.sh/{owner}/{repo}
+func parseSkillsShCollectionParts(raw string) (owner, repo string, err error) {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid URL: %w", err)
+	}
+	parts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
+	if len(parts) != 2 {
+		return "", "", fmt.Errorf("expected collection URL format: skills.sh/{owner}/{repo}, got: %s", parsed.Path)
+	}
+	return parts[0], parts[1], nil
+}
+
+// isSkillsShCollectionURL returns true if the URL points to a skills.sh collection (2-segment path).
+func isSkillsShCollectionURL(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host != "skills.sh" && host != "www.skills.sh" {
+		return false
+	}
+	parts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
+	return len(parts) == 2
+}
+
+// listSkillsShCollection lists all skills in a skills.sh collection repository.
+// It scans GitHub directory entries looking for SKILL.md files.
+func listSkillsShCollection(httpClient *http.Client, rawURL string) ([]importedSkill, error) {
+	owner, repo, err := parseSkillsShCollectionParts(rawURL)
+	if err != nil {
+		return nil, err
+	}
+
+	rawPrefix := fmt.Sprintf("https://raw.githubusercontent.com/%s/%s/main",
+		url.PathEscape(owner), url.PathEscape(repo))
+
+	// Check the common skill directory structures:
+	// 1. skills/{name}/SKILL.md  (most common)
+	// 2. {name}/SKILL.md  (flat layout)
+	candidateDirs := []string{"skills", ""}
+
+	var results []importedSkill
+
+	for _, baseDir := range candidateDirs {
+		apiURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/contents",
+			url.PathEscape(owner), url.PathEscape(repo))
+		if baseDir != "" {
+			apiURL += "/" + baseDir
+		}
+
+		resp, err := httpClient.Get(apiURL)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			if resp != nil {
+				resp.Body.Close()
+			}
+			continue
+		}
+
+		var entries []githubContentEntry
+		json.NewDecoder(resp.Body).Decode(&entries)
+		resp.Body.Close()
+
+		for _, entry := range entries {
+			if entry.Type != "dir" {
+				continue
+			}
+
+			skillDir := entry.Name
+			if baseDir != "" {
+				skillDir = baseDir + "/" + entry.Name
+			}
+
+			// Check if SKILL.md exists in this directory
+			skillMdURL := rawPrefix + "/" + skillDir + "/SKILL.md"
+			body, err := fetchRawFile(httpClient, skillMdURL)
+			if err != nil {
+				continue
+			}
+
+			name, description := parseSkillFrontmatter(string(body))
+			if name == "" {
+				name = entry.Name
+			}
+
+			results = append(results, importedSkill{
+				name:        name,
+				description: description,
+				content:     string(body),
+			})
+		}
+
+		// If we found skills in this directory, stop looking
+		if len(results) > 0 {
+			break
+		}
+	}
+
+	return results, nil
 }
 
 func fetchFromSkillsSh(httpClient *http.Client, rawURL string) (*importedSkill, error) {
@@ -855,6 +995,215 @@ func (h *Handler) ImportSkill(w http.ResponseWriter, r *http.Request) {
 	actorType, actorID := h.resolveActor(r, creatorID, workspaceID)
 	h.publish(protocol.EventSkillCreated, workspaceID, actorType, actorID, map[string]any{"skill": resp})
 	writeJSON(w, http.StatusCreated, resp)
+}
+
+// --- Batch import handlers ---
+
+func (h *Handler) ImportPreview(w http.ResponseWriter, r *http.Request) {
+	workspaceID := resolveWorkspaceID(r)
+
+	var req BatchImportPreviewRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	if req.URL == "" {
+		writeError(w, http.StatusBadRequest, "url is required")
+		return
+	}
+
+	source, normalized, err := detectImportSource(req.URL)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if source != sourceSkillsSh || !isSkillsShCollectionURL(normalized) {
+		writeError(w, http.StatusBadRequest, "batch import preview only supports skills.sh collection URLs (e.g. skills.sh/owner/repo)")
+		return
+	}
+
+	httpClient := &http.Client{Timeout: 60 * time.Second}
+	skills, err := listSkillsShCollection(httpClient, normalized)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	// Check which skills already exist in this workspace
+	existingSkills, err := h.Queries.ListSkillsByWorkspace(r.Context(), parseUUID(workspaceID))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list existing skills")
+		return
+	}
+	existingNames := make(map[string]bool)
+	for _, s := range existingSkills {
+		existingNames[s.Name] = true
+	}
+
+	items := make([]BatchImportPreviewItem, len(skills))
+	for i, s := range skills {
+		items[i] = BatchImportPreviewItem{
+			Name:        s.name,
+			Description: s.description,
+			Exists:      existingNames[s.name],
+		}
+	}
+
+	writeJSON(w, http.StatusOK, BatchImportPreviewResponse{
+		Source: "skills.sh",
+		URL:    normalized,
+		Skills: items,
+	})
+}
+
+func (h *Handler) BatchImport(w http.ResponseWriter, r *http.Request) {
+	workspaceID := resolveWorkspaceID(r)
+
+	creatorID, ok := requireUserID(w, r)
+	if !ok {
+		return
+	}
+
+	var req BatchImportRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	if req.URL == "" {
+		writeError(w, http.StatusBadRequest, "url is required")
+		return
+	}
+	if len(req.SkillNames) == 0 {
+		writeError(w, http.StatusBadRequest, "skill_names is required")
+		return
+	}
+
+	source, normalized, err := detectImportSource(req.URL)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	httpClient := &http.Client{Timeout: 60 * time.Second}
+
+	// Build individual skill URLs for import
+	selectedSet := make(map[string]bool)
+	for _, name := range req.SkillNames {
+		selectedSet[name] = true
+	}
+
+	var results []BatchImportResultItem
+	var importedCount, skippedCount, failedCount int
+
+	if source == sourceSkillsSh && isSkillsShCollectionURL(normalized) {
+		// Collection URL — parse owner/repo, then import each selected skill
+		owner, repo, err := parseSkillsShCollectionParts(normalized)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+
+		for _, skillName := range req.SkillNames {
+			skillURL := fmt.Sprintf("https://skills.sh/%s/%s/%s", owner, repo, skillName)
+
+			imported, err := fetchFromSkillsSh(httpClient, skillURL)
+			if err != nil {
+				results = append(results, BatchImportResultItem{
+					Name:    skillName,
+					Success: false,
+					Error:   err.Error(),
+				})
+				failedCount++
+				continue
+			}
+
+			// Use the fetched name (from frontmatter) rather than the URL-derived name
+			result := h.importSingleSkill(r, workspaceID, creatorID, imported)
+			results = append(results, result)
+			if result.Success {
+				importedCount++
+			} else if result.Error == "a skill with this name already exists" {
+				skippedCount++
+			} else {
+				failedCount++
+			}
+		}
+	} else {
+		writeError(w, http.StatusBadRequest, "batch import only supports skills.sh collection URLs")
+		return
+	}
+
+	resp := BatchImportResponse{
+		Imported: importedCount,
+		Skipped:  skippedCount,
+		Failed:   failedCount,
+		Results:  results,
+	}
+
+	// Publish event for each imported skill
+	actorType, actorID := h.resolveActor(r, creatorID, workspaceID)
+	for _, result := range results {
+		if result.Success && result.Skill != nil {
+			h.publish(protocol.EventSkillCreated, workspaceID, actorType, actorID, map[string]any{"skill": result.Skill})
+		}
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// importSingleSkill creates a single skill in the database from imported data.
+func (h *Handler) importSingleSkill(r *http.Request, workspaceID, creatorID string, imported *importedSkill) BatchImportResultItem {
+	tx, err := h.TxStarter.Begin(r.Context())
+	if err != nil {
+		return BatchImportResultItem{Name: imported.name, Success: false, Error: "failed to start transaction"}
+	}
+	defer tx.Rollback(r.Context())
+
+	qtx := h.Queries.WithTx(tx)
+
+	skill, err := qtx.CreateSkill(r.Context(), db.CreateSkillParams{
+		WorkspaceID: parseUUID(workspaceID),
+		Name:        imported.name,
+		Description: imported.description,
+		Content:     imported.content,
+		Config:      []byte("{}"),
+		CreatedBy:   parseUUID(creatorID),
+	})
+	if err != nil {
+		if isUniqueViolation(err) {
+			return BatchImportResultItem{Name: imported.name, Success: false, Error: "a skill with this name already exists"}
+		}
+		return BatchImportResultItem{Name: imported.name, Success: false, Error: "failed to create skill: " + err.Error()}
+	}
+
+	fileResps := make([]SkillFileResponse, 0, len(imported.files))
+	for _, f := range imported.files {
+		if !validateFilePath(f.path) {
+			continue
+		}
+		sf, err := qtx.UpsertSkillFile(r.Context(), db.UpsertSkillFileParams{
+			SkillID: skill.ID,
+			Path:    f.path,
+			Content: f.content,
+		})
+		if err != nil {
+			continue
+		}
+		fileResps = append(fileResps, skillFileToResponse(sf))
+	}
+
+	if err := tx.Commit(r.Context()); err != nil {
+		return BatchImportResultItem{Name: imported.name, Success: false, Error: "failed to commit"}
+	}
+
+	resp := SkillWithFilesResponse{
+		SkillResponse: skillToResponse(skill),
+		Files:         fileResps,
+	}
+	return BatchImportResultItem{Name: imported.name, Success: true, Skill: &resp}
 }
 
 // --- Skill File endpoints ---

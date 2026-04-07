@@ -67,6 +67,7 @@ import {
   PopoverContent,
 } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { toast } from "sonner";
@@ -449,21 +450,10 @@ function SkillsTab({
   const refreshAgents = useWorkspaceStore((s) => s.refreshAgents);
   const [saving, setSaving] = useState(false);
   const [showPicker, setShowPicker] = useState(false);
+  const [pickerSelected, setPickerSelected] = useState<Set<string>>(new Set());
 
   const agentSkillIds = new Set(agent.skills.map((s) => s.id));
   const availableSkills = workspaceSkills.filter((s) => !agentSkillIds.has(s.id));
-
-  const handleAdd = async (skillId: string) => {
-    setSaving(true);
-    try {
-      const newIds = [...agent.skills.map((s) => s.id), skillId];
-      await api.setAgentSkills(agent.id, { skill_ids: newIds });
-      await refreshAgents();
-    } finally {
-      setSaving(false);
-      setShowPicker(false);
-    }
-  };
 
   const handleRemove = async (skillId: string) => {
     setSaving(true);
@@ -474,6 +464,42 @@ function SkillsTab({
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleBatchAdd = async () => {
+    if (pickerSelected.size === 0) return;
+    setSaving(true);
+    try {
+      const newIds = [...agent.skills.map((s) => s.id), ...pickerSelected];
+      await api.setAgentSkills(agent.id, { skill_ids: newIds });
+      await refreshAgents();
+    } finally {
+      setSaving(false);
+      setShowPicker(false);
+      setPickerSelected(new Set());
+    }
+  };
+
+  const togglePickerSkill = (id: string) => {
+    setPickerSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const togglePickerAll = () => {
+    if (pickerSelected.size === availableSkills.length) {
+      setPickerSelected(new Set());
+    } else {
+      setPickerSelected(new Set(availableSkills.map((s) => s.id)));
+    }
+  };
+
+  const openPicker = () => {
+    setPickerSelected(new Set());
+    setShowPicker(true);
   };
 
   return (
@@ -488,11 +514,11 @@ function SkillsTab({
         <Button
           variant="outline"
           size="xs"
-          onClick={() => setShowPicker(true)}
+          onClick={openPicker}
           disabled={saving || availableSkills.length === 0}
         >
           <Plus className="h-3 w-3" />
-          Add Skill
+          Add Skills
         </Button>
       </div>
 
@@ -505,13 +531,13 @@ function SkillsTab({
           </p>
           {availableSkills.length > 0 && (
             <Button
-              onClick={() => setShowPicker(true)}
+              onClick={openPicker}
               size="xs"
               className="mt-3"
               disabled={saving}
             >
               <Plus className="h-3 w-3" />
-              Add Skill
+              Add Skills
             </Button>
           )}
         </div>
@@ -547,44 +573,71 @@ function SkillsTab({
         </div>
       )}
 
-      {/* Skill Picker Dialog */}
+      {/* Skill Picker Dialog — Multi-select */}
       {showPicker && (
         <Dialog open onOpenChange={(v) => { if (!v) setShowPicker(false); }}>
           <DialogContent className="max-w-md">
             <DialogHeader>
-              <DialogTitle className="text-sm">Add Skill</DialogTitle>
+              <DialogTitle className="text-sm">Add Skills</DialogTitle>
               <DialogDescription className="text-xs">
-                Select a skill to assign to this agent.
+                Select one or more skills to assign to this agent.
               </DialogDescription>
             </DialogHeader>
-            <div className="max-h-64 overflow-y-auto space-y-1">
-              {availableSkills.map((skill) => (
-                <button
-                  key={skill.id}
-                  onClick={() => handleAdd(skill.id)}
-                  disabled={saving}
-                  className="flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-left text-sm transition-colors hover:bg-accent/50"
-                >
-                  <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />
-                  <div className="min-w-0 flex-1">
-                    <div className="font-medium">{skill.name}</div>
-                    {skill.description && (
-                      <div className="text-xs text-muted-foreground truncate">
-                        {skill.description}
-                      </div>
-                    )}
-                  </div>
-                </button>
-              ))}
-              {availableSkills.length === 0 && (
-                <p className="py-6 text-center text-xs text-muted-foreground">
-                  All workspace skills are already assigned.
-                </p>
+            <div>
+              {availableSkills.length > 1 && (
+                <div className="flex items-center justify-between px-1 mb-2">
+                  <span className="text-xs text-muted-foreground">
+                    {pickerSelected.size} of {availableSkills.length} selected
+                  </span>
+                  <button
+                    onClick={togglePickerAll}
+                    className="text-xs text-primary hover:underline"
+                  >
+                    {pickerSelected.size === availableSkills.length
+                      ? "Deselect all"
+                      : "Select all"}
+                  </button>
+                </div>
               )}
+              <div className="max-h-64 overflow-y-auto space-y-1">
+                {availableSkills.map((skill) => (
+                  <label
+                    key={skill.id}
+                    className="flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-sm transition-colors hover:bg-accent/50 cursor-pointer"
+                  >
+                    <Checkbox
+                      checked={pickerSelected.has(skill.id)}
+                      onCheckedChange={() => togglePickerSkill(skill.id)}
+                    />
+                    <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />
+                    <div className="min-w-0 flex-1">
+                      <div className="font-medium">{skill.name}</div>
+                      {skill.description && (
+                        <div className="text-xs text-muted-foreground truncate">
+                          {skill.description}
+                        </div>
+                      )}
+                    </div>
+                  </label>
+                ))}
+                {availableSkills.length === 0 && (
+                  <p className="py-6 text-center text-xs text-muted-foreground">
+                    All workspace skills are already assigned.
+                  </p>
+                )}
+              </div>
             </div>
             <DialogFooter>
               <Button variant="ghost" onClick={() => setShowPicker(false)}>
                 Cancel
+              </Button>
+              <Button
+                onClick={handleBatchAdd}
+                disabled={saving || pickerSelected.size === 0}
+              >
+                {saving
+                  ? "Adding..."
+                  : `Add ${pickerSelected.size} skill${pickerSelected.size !== 1 ? "s" : ""}`}
               </Button>
             </DialogFooter>
           </DialogContent>
