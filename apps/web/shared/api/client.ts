@@ -25,6 +25,9 @@ import type {
   CreateSkillRequest,
   UpdateSkillRequest,
   SetAgentSkillsRequest,
+  BatchImportPreviewResponse,
+  BatchImportRequest,
+  BatchImportResponse,
   PersonalAccessToken,
   CreatePersonalAccessTokenRequest,
   CreatePersonalAccessTokenResponse,
@@ -488,6 +491,20 @@ export class ApiClient {
 
   async importSkill(data: { url: string }): Promise<Skill> {
     return this.fetch("/api/skills/import", {
+      method: "POST",
+      body: JSON.stringify(data),
+    });
+  }
+
+  async importPreview(data: { url: string }): Promise<BatchImportPreviewResponse> {
+    return this.fetch("/api/skills/import-preview", {
+      method: "POST",
+      body: JSON.stringify(data),
+    });
+  }
+
+  async batchImport(data: BatchImportRequest): Promise<BatchImportResponse> {
+    return this.fetch("/api/skills/batch-import", {
       method: "POST",
       body: JSON.stringify(data),
     });

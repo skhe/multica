@@ -9,8 +9,9 @@ import {
   Save,
   AlertCircle,
   Download,
+  Loader2,
 } from "lucide-react";
-import type { Skill, CreateSkillRequest, UpdateSkillRequest } from "@/shared/types";
+import type { Skill, CreateSkillRequest, UpdateSkillRequest, BatchImportPreviewItem } from "@/shared/types";
 import {
   Dialog,
   DialogContent,
@@ -27,6 +28,7 @@ import {
 import { Tooltip, TooltipTrigger, TooltipContent } from "@/components/ui/tooltip";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -41,14 +43,30 @@ import { FileViewer } from "./file-viewer";
 // Create Skill Dialog
 // ---------------------------------------------------------------------------
 
+/** Check if a URL looks like a skills.sh collection (owner/repo, 2 segments) */
+function isCollectionURL(url: string): boolean {
+  const trimmed = url.trim().toLowerCase();
+  if (!trimmed.includes("skills.sh")) return false;
+  try {
+    const normalized = trimmed.startsWith("http") ? trimmed : `https://${trimmed}`;
+    const parsed = new URL(normalized);
+    const parts = parsed.pathname.replace(/^\/|\/$/g, "").split("/").filter(Boolean);
+    return parts.length === 2;
+  } catch {
+    return false;
+  }
+}
+
 function CreateSkillDialog({
   onClose,
   onCreate,
   onImport,
+  onBatchImport,
 }: {
   onClose: () => void;
   onCreate: (data: CreateSkillRequest) => Promise<void>;
   onImport: (url: string) => Promise<void>;
+  onBatchImport: (url: string, skillNames: string[]) => Promise<void>;
 }) {
   const [tab, setTab] = useState<"create" | "import">("create");
   const [name, setName] = useState("");
@@ -57,12 +75,20 @@ function CreateSkillDialog({
   const [loading, setLoading] = useState(false);
   const [importError, setImportError] = useState("");
 
+  // Batch import preview state
+  const [previewItems, setPreviewItems] = useState<BatchImportPreviewItem[] | null>(null);
+  const [selectedSkills, setSelectedSkills] = useState<Set<string>>(new Set());
+  const [previewing, setPreviewing] = useState(false);
+  const [batchImporting, setBatchImporting] = useState(false);
+
   const detectedSource = (() => {
     const url = importUrl.trim().toLowerCase();
     if (url.includes("clawhub.ai")) return "clawhub" as const;
     if (url.includes("skills.sh")) return "skills.sh" as const;
     return null;
   })();
+
+  const isCollection = isCollectionURL(importUrl);
 
   const handleCreate = async () => {
     if (!name.trim()) return;
@@ -77,6 +103,28 @@ function CreateSkillDialog({
 
   const handleImport = async () => {
     if (!importUrl.trim()) return;
+
+    // If it's a collection URL, load preview first
+    if (isCollection && !previewItems) {
+      setPreviewing(true);
+      setImportError("");
+      try {
+        const preview = await api.importPreview({ url: importUrl.trim() });
+        setPreviewItems(preview.skills);
+        // Select all non-existing skills by default
+        const toSelect = new Set(
+          preview.skills.filter((s) => !s.exists).map((s) => s.name),
+        );
+        setSelectedSkills(toSelect);
+      } catch (err) {
+        setImportError(err instanceof Error ? err.message : "Failed to load preview");
+      } finally {
+        setPreviewing(false);
+      }
+      return;
+    }
+
+    // Single skill import
     setLoading(true);
     setImportError("");
     try {
@@ -88,9 +136,41 @@ function CreateSkillDialog({
     }
   };
 
+  const handleBatchImport = async () => {
+    if (selectedSkills.size === 0) return;
+    setBatchImporting(true);
+    setImportError("");
+    try {
+      await onBatchImport(importUrl.trim(), Array.from(selectedSkills));
+      onClose();
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : "Batch import failed");
+      setBatchImporting(false);
+    }
+  };
+
+  const toggleSkill = (name: string) => {
+    setSelectedSkills((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
+
+  const toggleAll = () => {
+    if (!previewItems) return;
+    const selectable = previewItems.filter((s) => !s.exists);
+    if (selectedSkills.size === selectable.length) {
+      setSelectedSkills(new Set());
+    } else {
+      setSelectedSkills(new Set(selectable.map((s) => s.name)));
+    }
+  };
+
   return (
     <Dialog open onOpenChange={(v) => { if (!v) onClose(); }}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className={previewItems ? "sm:max-w-lg" : "sm:max-w-md"}>
         <DialogHeader>
           <DialogTitle>Add Skill</DialogTitle>
           <DialogDescription>
@@ -98,7 +178,7 @@ function CreateSkillDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <Tabs value={tab} onValueChange={(v) => setTab(v as "create" | "import")}>
+        <Tabs value={tab} onValueChange={(v) => { setTab(v as "create" | "import"); setPreviewItems(null); }}>
           <TabsList className="w-full">
             <TabsTrigger value="create" className="flex-1">
               <Plus className="mr-1.5 h-3 w-3" />
@@ -137,44 +217,106 @@ function CreateSkillDialog({
 
           <TabsContent value="import" className="space-y-4 mt-4 min-h-[180px]">
             <div>
-              <Label className="text-xs text-muted-foreground">Skill URL</Label>
+              <Label className="text-xs text-muted-foreground">Skill URL or Collection URL</Label>
               <Input
                 autoFocus
                 type="text"
                 value={importUrl}
-                onChange={(e) => { setImportUrl(e.target.value); setImportError(""); }}
-                placeholder="Paste a skill URL..."
+                onChange={(e) => { setImportUrl(e.target.value); setImportError(""); setPreviewItems(null); }}
+                placeholder="Paste a skill or collection URL..."
                 className="mt-1"
-                onKeyDown={(e) => e.key === "Enter" && handleImport()}
+                onKeyDown={(e) => e.key === "Enter" && !previewItems && handleImport()}
               />
             </div>
 
             {/* Supported sources — highlight on detection */}
-            <div>
-              <p className="text-xs text-muted-foreground mb-2">Supported sources</p>
-              <div className="grid grid-cols-2 gap-2">
-                <div className={`rounded-lg border px-3 py-2.5 transition-colors ${
-                  detectedSource === "clawhub"
-                    ? "border-primary bg-primary/5"
-                    : ""
-                }`}>
-                  <div className="text-xs font-medium">ClawHub</div>
-                  <div className="mt-0.5 truncate text-[11px] text-muted-foreground font-mono">
-                    clawhub.ai/owner/skill
+            {!previewItems && (
+              <div>
+                <p className="text-xs text-muted-foreground mb-2">Supported sources</p>
+                <div className="grid grid-cols-3 gap-2">
+                  <div className={`rounded-lg border px-3 py-2.5 transition-colors ${
+                    detectedSource === "clawhub"
+                      ? "border-primary bg-primary/5"
+                      : ""
+                  }`}>
+                    <div className="text-xs font-medium">ClawHub</div>
+                    <div className="mt-0.5 truncate text-[11px] text-muted-foreground font-mono">
+                      clawhub.ai/owner/skill
+                    </div>
                   </div>
-                </div>
-                <div className={`rounded-lg border px-3 py-2.5 transition-colors ${
-                  detectedSource === "skills.sh"
-                    ? "border-primary bg-primary/5"
-                    : ""
-                }`}>
-                  <div className="text-xs font-medium">Skills.sh</div>
-                  <div className="mt-0.5 truncate text-[11px] text-muted-foreground font-mono">
-                    skills.sh/owner/repo/skill
+                  <div className={`rounded-lg border px-3 py-2.5 transition-colors ${
+                    detectedSource === "skills.sh" && !isCollection
+                      ? "border-primary bg-primary/5"
+                      : ""
+                  }`}>
+                    <div className="text-xs font-medium">Skills.sh</div>
+                    <div className="mt-0.5 truncate text-[11px] text-muted-foreground font-mono">
+                      skills.sh/.../skill
+                    </div>
+                  </div>
+                  <div className={`rounded-lg border px-3 py-2.5 transition-colors ${
+                    isCollection
+                      ? "border-primary bg-primary/5"
+                      : ""
+                  }`}>
+                    <div className="text-xs font-medium">Collection</div>
+                    <div className="mt-0.5 truncate text-[11px] text-muted-foreground font-mono">
+                      skills.sh/owner/repo
+                    </div>
                   </div>
                 </div>
               </div>
-            </div>
+            )}
+
+            {/* Batch import preview list */}
+            {previewItems && (
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <p className="text-xs text-muted-foreground">
+                    {previewItems.length} skill{previewItems.length !== 1 ? "s" : ""} found
+                  </p>
+                  <button
+                    onClick={toggleAll}
+                    className="text-xs text-primary hover:underline"
+                  >
+                    {selectedSkills.size === previewItems.filter((s) => !s.exists).length
+                      ? "Deselect all"
+                      : "Select all"}
+                  </button>
+                </div>
+                <div className="max-h-56 overflow-y-auto space-y-1 rounded-md border p-1">
+                  {previewItems.map((item) => (
+                    <label
+                      key={item.name}
+                      className={`flex items-center gap-3 rounded-md px-3 py-2 text-sm transition-colors ${
+                        item.exists
+                          ? "opacity-50 cursor-not-allowed"
+                          : "cursor-pointer hover:bg-accent/50"
+                      }`}
+                    >
+                      <Checkbox
+                        checked={item.exists ? false : selectedSkills.has(item.name)}
+                        onCheckedChange={() => !item.exists && toggleSkill(item.name)}
+                        disabled={item.exists}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="font-medium truncate">{item.name}</div>
+                        {item.description && (
+                          <div className="text-xs text-muted-foreground truncate">
+                            {item.description}
+                          </div>
+                        )}
+                      </div>
+                      {item.exists && (
+                        <Badge variant="secondary" className="text-[10px]">
+                          Already imported
+                        </Badge>
+                      )}
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {importError && (
               <div className="flex items-center gap-2 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
@@ -191,14 +333,41 @@ function CreateSkillDialog({
             <Button onClick={handleCreate} disabled={loading || !name.trim()}>
               {loading ? "Creating..." : "Create"}
             </Button>
+          ) : previewItems ? (
+            <Button
+              onClick={handleBatchImport}
+              disabled={batchImporting || selectedSkills.size === 0}
+            >
+              {batchImporting ? (
+                <>
+                  <Loader2 className="mr-1.5 h-3 w-3 animate-spin" />
+                  Importing {selectedSkills.size} skill{selectedSkills.size !== 1 ? "s" : ""}...
+                </>
+              ) : (
+                <>
+                  <Download className="mr-1.5 h-3 w-3" />
+                  Import {selectedSkills.size} skill{selectedSkills.size !== 1 ? "s" : ""}
+                </>
+              )}
+            </Button>
           ) : (
-            <Button onClick={handleImport} disabled={loading || !importUrl.trim()}>
-              {loading ? (
+            <Button onClick={handleImport} disabled={loading || previewing || !importUrl.trim()}>
+              {previewing ? (
+                <>
+                  <Loader2 className="mr-1.5 h-3 w-3 animate-spin" />
+                  Loading preview...
+                </>
+              ) : loading ? (
                 detectedSource === "clawhub"
                   ? "Importing from ClawHub..."
                   : detectedSource === "skills.sh"
                     ? "Importing from Skills.sh..."
                     : "Importing..."
+              ) : isCollection ? (
+                <>
+                  <Download className="mr-1.5 h-3 w-3" />
+                  Preview Collection
+                </>
               ) : (
                 <>
                   <Download className="mr-1.5 h-3 w-3" />
@@ -612,6 +781,20 @@ export default function SkillsPage() {
     setSelectedId(skill.id);
   };
 
+  const handleBatchImport = async (url: string, skillNames: string[]) => {
+    const result = await api.batchImport({ url, skill_names: skillNames });
+    for (const item of result.results) {
+      if (item.success && item.skill) {
+        upsertSkill(item.skill as Skill);
+      }
+    }
+    // Select the first imported skill
+    const firstImported = result.results.find((r) => r.success && r.skill);
+    if (firstImported?.skill) {
+      setSelectedId(firstImported.skill.id);
+    }
+  };
+
   const handleUpdate = async (id: string, data: UpdateSkillRequest) => {
     const updated = await api.updateSkill(id, data);
     upsertSkill(updated);
@@ -728,6 +911,7 @@ export default function SkillsPage() {
           onClose={() => setShowCreate(false)}
           onCreate={handleCreate}
           onImport={handleImport}
+          onBatchImport={handleBatchImport}
         />
       )}
     </ResizablePanelGroup>

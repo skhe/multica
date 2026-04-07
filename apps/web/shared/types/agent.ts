@@ -146,6 +146,37 @@ export interface SetAgentSkillsRequest {
   skill_ids: string[];
 }
 
+export interface BatchImportPreviewItem {
+  name: string;
+  description: string;
+  exists: boolean;
+}
+
+export interface BatchImportPreviewResponse {
+  source: string;
+  url: string;
+  skills: BatchImportPreviewItem[];
+}
+
+export interface BatchImportRequest {
+  url: string;
+  skill_names: string[];
+}
+
+export interface BatchImportResultItem {
+  name: string;
+  success: boolean;
+  error?: string;
+  skill?: Skill;
+}
+
+export interface BatchImportResponse {
+  imported: number;
+  skipped: number;
+  failed: number;
+  results: BatchImportResultItem[];
+}
+
 export type RuntimePingStatus = "pending" | "running" | "completed" | "failed" | "timeout";
 
 export interface RuntimePing {
